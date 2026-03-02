@@ -28,6 +28,9 @@ from .dora import (
 )
 
 
+from .statemachine import State, StateMachineOperator, Transition
+
+
 class DoraStatus(Enum):
     """Dora status to indicate if operator `on_input` loop should be stopped.
 

@@ -465,3 +465,119 @@ def run(dataflow_path: str, uv: bool = None, stop_after: float = None) -> None:
 
 def start_runtime() -> None:
     """Start a runtime for Operators"""
+
+# ---------------------------------------------------------------------------
+# State machine abstraction
+# ---------------------------------------------------------------------------
+
+class Transition:
+    """Describes an edge in the state graph.
+
+    Args:
+        trigger: Input id that fires this transition, or ``"*"`` for any input.
+        target: Name of the destination state.
+        condition: Optional ``(dora_event) -> bool`` predicate.
+        action: Optional ``(dora_event, send_output) -> None`` callback called
+            before the transition executes.
+    """
+
+    trigger: str
+    target: str
+    condition: typing.Callable[[dict], bool] | None
+    action: typing.Callable[[dict, typing.Any], None] | None
+
+    def __init__(
+        self,
+        trigger: str,
+        target: str,
+        condition: typing.Callable[[dict], bool] | None = None,
+        action: typing.Callable[[dict, typing.Any], None] | None = None,
+    ) -> None: ...
+
+class State:
+    """A node in the state graph.
+
+    Args:
+        name: Unique state identifier.
+        transitions: Ordered list of outgoing :class:`Transition` objects.
+        on_enter: ``(dora_event, send_output) -> None`` called on entry.
+        on_exit: ``(dora_event, send_output) -> None`` called on exit.
+        timeout_seconds: Seconds before a ``__timeout__`` event is synthesised.
+        timeout_target: State to enter on timeout (shorthand for a
+            ``Transition("__timeout__", …)``).
+        max_retries: Unmatched-event limit before retry exhaustion (0 = unlimited).
+        retry_target: State entered on retry exhaustion; defaults to ``"error"``.
+    """
+
+    name: str
+    transitions: list[Transition]
+    on_enter: typing.Callable | None
+    on_exit: typing.Callable | None
+    timeout_seconds: float | None
+    timeout_target: str | None
+    max_retries: int
+    retry_target: str | None
+
+    def __init__(
+        self,
+        name: str,
+        transitions: list[Transition] | None = None,
+        on_enter: typing.Callable | None = None,
+        on_exit: typing.Callable | None = None,
+        timeout_seconds: float | None = None,
+        timeout_target: str | None = None,
+        max_retries: int = 0,
+        retry_target: str | None = None,
+    ) -> None: ...
+
+class StateMachineOperator:
+    """Base class for Dora operators built as state machines.
+
+    Subclass this, name the concrete class ``Operator``, register states in
+    ``__init__``, and assign ``self.initial_state``.
+
+    The Dora runtime calls ``on_event`` for every incoming event.
+
+    Example::
+
+        class Operator(StateMachineOperator):
+            def __init__(self):
+                super().__init__()
+                self.add_state(State("idle", transitions=[
+                    Transition("start", "running"),
+                ]))
+                self.add_state(State("running"))
+                self.initial_state = "idle"
+    """
+
+    TICK_INPUT_ID: str
+
+    @property
+    def initial_state(self) -> str | None: ...
+    @initial_state.setter
+    def initial_state(self, name: str) -> None: ...
+
+    @property
+    def current_state_name(self) -> str | None:
+        """Name of the currently active state."""
+        ...
+
+    def add_state(self, state: State) -> "StateMachineOperator":
+        """Register *state*.  Returns *self* for method chaining."""
+        ...
+
+    def add_transition(self, from_state: str, transition: Transition) -> "StateMachineOperator":
+        """Append *transition* to an already-registered state."""
+        ...
+
+    def is_in_state(self, name: str) -> bool:
+        """Return ``True`` if the machine is currently in state *name*."""
+        ...
+
+    def elapsed_in_state(self) -> float:
+        """Seconds elapsed since the current state was entered."""
+        ...
+
+    def on_event(self, dora_event: dict, send_output: typing.Any) -> typing.Any:
+        """Dora operator protocol entry point."""
+        ...

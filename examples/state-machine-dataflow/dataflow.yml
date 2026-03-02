@@ -1,0 +1,55 @@
+nodes:
+  # Emits a "start" command once at startup to kick off the state machine.
+  - id: user-input
+    path: user_input_node.py
+    inputs:
+      tick: dora/timer/millis/500
+    outputs:
+      - start_cmd
+
+  # Simulates arm sensor readings (position reached, grip force, loop complete, etc.)
+  - id: arm-sensor
+    path: arm_sensor_node.py
+    inputs:
+      tick: dora/timer/millis/200
+      current_state: knot-tying-op/current_state
+    outputs:
+      - position_reached
+      - grip_confirmed
+      - loop_complete
+      - tension
+      - vision_ok
+
+  # Core state machine: orchestrates the knot-tying sequence.
+  - id: knot-tying-op
+    operator:
+      python: knot_tying_op.py
+      inputs:
+        tick: dora/timer/millis/100
+        start_cmd: user-input/start_cmd
+        position_reached: arm-sensor/position_reached
+        grip_confirmed: arm-sensor/grip_confirmed
+        loop_complete: arm-sensor/loop_complete
+        tension: arm-sensor/tension
+        vision_ok: arm-sensor/vision_ok
+      outputs:
+        - current_state
+        - state_status
+        - state_error
+        - arm_command
+
+  # Receives arm_command and simulates execution.
+  - id: arm-controller
+    operator:
+      python: arm_controller_op.py
+      inputs:
+        arm_command: knot-tying-op/arm_command
+      outputs: []
+
+  # Monitors state transitions for logging and observability.
+  - id: monitor
+    path: monitor_node.py
+    inputs:
+      current_state: knot-tying-op/current_state
+      state_status: knot-tying-op/state_status
+      state_error: knot-tying-op/state_error
