@@ -81,6 +81,7 @@ mod node_communication;
 mod pending;
 mod socket_stream_utils;
 mod spawn;
+pub mod state_machine;
 
 #[cfg(feature = "telemetry")]
 use dora_tracing::telemetry::serialize_context;
@@ -588,6 +589,25 @@ impl Daemon {
                         socket_stream_send(connection, &msg).await.wrap_err(
                             "failed to send SpawnDataflowResult message to dora-coordinator",
                         )?;
+                    }
+                }
+                Event::StateMachineTimerCheck { dataflow_id } => {
+                    // Check timer-based triggers and timeouts
+                    let sm_transitions = if let Some(dataflow) = self.running.get_mut(&dataflow_id)
+                    {
+                        if let Some(sm) = &mut dataflow.state_machine_manager {
+                            let mut transitions = sm.check_timers();
+                            transitions.extend(sm.check_timeouts());
+                            transitions
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    if !sm_transitions.is_empty() {
+                        self.process_sm_transitions(dataflow_id, sm_transitions)
+                            .await?;
                     }
                 }
                 Event::NodeStopped {
@@ -1367,10 +1387,31 @@ impl Daemon {
         let spawner = Spawner {
             dataflow_id,
             daemon_tx: self.events_tx.clone(),
-            dataflow_descriptor,
+            dataflow_descriptor: dataflow_descriptor.clone(),
             clock: self.clock.clone(),
             uv,
         };
+
+        // Initialize state machine manager if state machines are defined
+        let sm_initial_active = if let Some(sm_descriptors) = &dataflow_descriptor.state_machines {
+            if !sm_descriptors.is_empty() {
+                let sm_manager = state_machine::StateMachineManager::new(sm_descriptors);
+                let active = sm_manager.initial_active_nodes();
+                dataflow.state_machine_manager = Some(sm_manager);
+                Some(active)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Store spawner and working dirs for later state-machine transitions
+        if sm_initial_active.is_some() {
+            dataflow.spawner = Some(spawner.clone());
+            dataflow.base_working_dir = base_working_dir.clone();
+            dataflow.node_working_dirs = node_working_dirs.clone();
+        }
 
         let mut tasks = Vec::new();
 
@@ -1379,6 +1420,19 @@ impl Daemon {
             let mut logger = logger.reborrow().for_node(node.id.clone());
             let local = spawn_nodes.contains(&node.id);
             if local {
+                // If this node is SM-managed and NOT in the initial state, skip spawning
+                if let Some(active) = &sm_initial_active {
+                    let is_managed = dataflow
+                        .state_machine_manager
+                        .as_ref()
+                        .map_or(false, |sm| sm.is_managed(&node.id));
+                    if is_managed && !active.contains(&node.id) {
+                        // Defer — will be started on state transition
+                        dataflow.deferred_nodes.insert(node.id.clone(), node);
+                        continue;
+                    }
+                }
+
                 let dynamic_node = node.kind.dynamic();
                 if dynamic_node {
                     dataflow.dynamic_nodes.insert(node.id.clone());
@@ -1917,7 +1971,26 @@ impl Daemon {
         )
         .await?;
 
-        let output_id = OutputId(node_id, output_id);
+        // Feed node output to state machine engine
+        let sm_transitions = if let Some(sm) = &mut dataflow.state_machine_manager {
+            let mut transitions = sm.on_node_output(&node_id, output_id.as_str());
+            // Evaluate data-based filters
+            if let Some(ref bytes) = data_bytes {
+                transitions.extend(sm.evaluate_filters(&node_id, output_id.as_str(), bytes));
+            }
+            // Attach event data to transitions for capture_variable / capture_input
+            if let Some(ref bytes) = data_bytes {
+                for t in &mut transitions {
+                    t.event_data = Some(bytes.to_vec());
+                    t.event_metadata = Some(metadata.clone());
+                }
+            }
+            transitions
+        } else {
+            Vec::new()
+        };
+
+        let output_id = OutputId(node_id.clone(), output_id);
         let remote_receivers = dataflow.open_external_mappings.contains(&output_id)
             || dataflow.publish_all_messages_to_zenoh;
         if remote_receivers {
@@ -1929,6 +2002,12 @@ impl Daemon {
                 data: data_bytes,
             };
             self.send_to_remote_receivers(dataflow_id, &output_id, event)
+                .await?;
+        }
+
+        // Process any state machine transitions triggered by this output
+        if !sm_transitions.is_empty() {
+            self.process_sm_transitions(dataflow_id, sm_transitions)
                 .await?;
         }
 
@@ -2581,6 +2660,59 @@ impl Daemon {
                     }
                 }
 
+                // Check if this node stop was intentionally triggered by a state machine
+                let intentionally_stopped = self
+                    .running
+                    .get(&dataflow_id)
+                    .map_or(false, |d| d.intentionally_stopped.contains(&node_id));
+
+                if intentionally_stopped {
+                    // SM-managed stop — don't treat as error, don't restart.
+                    // Remove from running_nodes so the node can be cleanly re-spawned later.
+                    if let Some(dataflow) = self.running.get_mut(&dataflow_id) {
+                        dataflow.intentionally_stopped.remove(&node_id);
+                        dataflow.running_nodes.remove(&node_id);
+                    }
+                } else if !restart {
+                    // Feed completion/error to state machine
+                    let sm_transitions = if let Some(dataflow) = self.running.get_mut(&dataflow_id)
+                    {
+                        if let Some(sm) = &mut dataflow.state_machine_manager {
+                            if node_result.is_ok() {
+                                sm.on_node_completed(&node_id)
+                            } else {
+                                // Handle error recovery
+                                let error_msg = match &node_result {
+                                    Err(e) => format!("{e}"),
+                                    Ok(()) => String::new(),
+                                };
+                                if let Some(recovery) = sm.on_node_error(&node_id, &error_msg) {
+                                    match recovery {
+                                        state_machine::ErrorRecoveryAction::TransitionTo(t) => {
+                                            vec![t]
+                                        }
+                                        state_machine::ErrorRecoveryAction::Retry { .. } => {
+                                            // Retry will be handled by restart logic
+                                            Vec::new()
+                                        }
+                                    }
+                                } else {
+                                    Vec::new()
+                                }
+                            }
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+
+                    if !sm_transitions.is_empty() {
+                        self.process_sm_transitions(dataflow_id, sm_transitions)
+                            .await?;
+                    }
+                }
+
                 if restart {
                     self.logger
                         .for_dataflow(dataflow_id)
@@ -2591,7 +2723,7 @@ impl Daemon {
                             "node will be restarted",
                         )
                         .await;
-                } else {
+                } else if !intentionally_stopped {
                     self.dataflow_node_results
                         .entry(dataflow_id)
                         .or_default()
@@ -2602,6 +2734,295 @@ impl Daemon {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Process pending state machine transitions by stopping old-state nodes
+    /// and starting new-state nodes.
+    async fn process_sm_transitions(
+        &mut self,
+        dataflow_id: DataflowId,
+        transitions: Vec<state_machine::PendingTransition>,
+    ) -> eyre::Result<()> {
+        let mut pending = transitions;
+
+        while let Some(transition) = pending.pop() {
+            let result = {
+                let dataflow = self.running.get_mut(&dataflow_id);
+                let dataflow = match dataflow {
+                    Some(d) => d,
+                    None => continue,
+                };
+                let sm = match &mut dataflow.state_machine_manager {
+                    Some(sm) => sm,
+                    None => continue,
+                };
+                sm.execute_transition(&transition)
+            };
+
+            let Some(result) = result else {
+                continue;
+            };
+
+            // Stop nodes that are leaving the old state
+            for node_id in &result.nodes_to_stop {
+                if let Err(e) = self.stop_single_node(dataflow_id, node_id).await {
+                    tracing::warn!("[sm] failed to stop node `{node_id}`: {e:?}");
+                }
+            }
+
+            // Handle entry delay
+            if let Some(delay) = result.entry_delay {
+                tokio::time::sleep(delay).await;
+            }
+
+            // Store captured inputs before spawning
+            if !result.action_effects.inputs_to_capture.is_empty() {
+                if let Some(dataflow) = self.running.get_mut(&dataflow_id) {
+                    if let Some(sm) = &mut dataflow.state_machine_manager {
+                        sm.store_captured_inputs(result.action_effects.inputs_to_capture.clone());
+                    }
+                }
+            }
+
+            // Start nodes that are entering the new state
+            for node_id in &result.nodes_to_start {
+                if let Err(e) = self.spawn_single_node(dataflow_id, node_id).await {
+                    tracing::error!("[sm] failed to spawn node `{node_id}`: {e:?}");
+                }
+            }
+
+            // Replay captured inputs to newly spawned nodes
+            if let Some(dataflow) = self.running.get_mut(&dataflow_id) {
+                if let Some(sm) = &mut dataflow.state_machine_manager {
+                    let captured = sm.take_captured_inputs();
+                    for ci in &captured {
+                        let input_id = DataId::from(ci.input_id.clone());
+                        let data =
+                            Some(DataMessage::Vec(AVec::from_slice(1, &ci.data)));
+                        for node_id in &result.nodes_to_start {
+                            if let Some(channel) =
+                                dataflow.subscribe_channels.get(node_id)
+                            {
+                                let _ = channel.send(Timestamped {
+                                    inner: NodeEvent::Input {
+                                        id: input_id.clone(),
+                                        metadata: ci.metadata.clone(),
+                                        data: data.clone(),
+                                    },
+                                    timestamp: ci.metadata.timestamp(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Publish events emitted by SM actions
+            for event in &result.action_effects.events_to_emit {
+                if let Err(e) = self
+                    .publish_sm_event(dataflow_id, &event.topic, event.payload.as_ref())
+                    .await
+                {
+                    tracing::warn!("[sm] failed to publish event `{}`: {e:?}", event.topic);
+                }
+            }
+
+            // Handle machine completion with loop (non-recursive)
+            if result.machine_completed && result.should_loop {
+                if let Some(dataflow) = self.running.get_mut(&dataflow_id) {
+                    if let Some(sm) = &mut dataflow.state_machine_manager {
+                        if let Some(reset_transition) = sm.reset_to_initial(&transition.machine_id)
+                        {
+                            pending.push(reset_transition);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Publish an event emitted by a state machine action into the dataflow routing.
+    async fn publish_sm_event(
+        &mut self,
+        dataflow_id: DataflowId,
+        topic: &str,
+        payload: Option<&serde_json::Value>,
+    ) -> eyre::Result<()> {
+        let (source_node_str, output_str) = topic
+            .split_once('/')
+            .unwrap_or(("state-machine", topic));
+        let node_id = NodeId::from(source_node_str.to_string());
+        let output_id = DataId::from(output_str.to_string());
+
+        let data = payload.map(|p| {
+            let json_str = serde_json::to_string(p).unwrap_or_default();
+            DataMessage::Vec(AVec::from_slice(1, json_str.as_bytes()))
+        });
+
+        let type_info = if data.is_some() {
+            ArrowTypeInfo {
+                data_type: DataType::Utf8,
+                len: 1,
+                null_count: 0,
+                validity: None,
+                offset: 0,
+                buffer_offsets: vec![],
+                child_data: vec![],
+            }
+        } else {
+            empty_type_info()
+        };
+        let metadata = metadata::Metadata::new(self.clock.new_timestamp(), type_info);
+
+        let dataflow = self
+            .running
+            .get_mut(&dataflow_id)
+            .ok_or_else(|| eyre::eyre!("no running dataflow {dataflow_id}"))?;
+        let _data_bytes = send_output_to_local_receivers(
+            node_id,
+            output_id,
+            dataflow,
+            &metadata,
+            data,
+            &self.clock,
+        )
+        .await?;
+
+        // Do NOT feed back into sm.on_node_output() — prevents infinite loops
+        tracing::debug!("[sm] published event to topic `{topic}`");
+        Ok(())
+    }
+
+    async fn spawn_single_node(
+        &mut self,
+        dataflow_id: DataflowId,
+        node_id: &NodeId,
+    ) -> eyre::Result<()> {
+        let dataflow = self
+            .running
+            .get_mut(&dataflow_id)
+            .ok_or_else(|| eyre::eyre!("no running dataflow {dataflow_id}"))?;
+
+        // Take the deferred node (keep it in deferred_nodes for potential re-spawn on loop)
+        let mut node = dataflow
+            .deferred_nodes
+            .get(node_id)
+            .ok_or_else(|| eyre::eyre!("node `{node_id}` not in deferred_nodes"))?
+            .clone();
+
+        // Inject SM variables as SM_<UPPER_NAME> env vars
+        if let Some(sm) = &dataflow.state_machine_manager {
+            if let Some(machine_id) = sm.machine_for_node(node_id) {
+                if let Some(vars) = sm.variables(machine_id) {
+                    let env = node.env.get_or_insert_with(BTreeMap::new);
+                    for (name, value) in vars {
+                        env.insert(
+                            format!("SM_{}", name.to_uppercase()),
+                            value.clone(),
+                        );
+                    }
+                }
+            }
+        }
+
+        let spawner = dataflow
+            .spawner
+            .clone()
+            .ok_or_else(|| eyre::eyre!("no spawner stored for dataflow {dataflow_id}"))?;
+
+        let base_working_dir = dataflow.base_working_dir.clone();
+        let configured_node_working_dir = dataflow.node_working_dirs.get(node_id).cloned();
+        let node_working_dir = configured_node_working_dir
+            .or_else(|| {
+                node.deploy
+                    .as_ref()
+                    .and_then(|d| d.working_dir.as_ref().map(|d| base_working_dir.join(d)))
+            })
+            .unwrap_or(base_working_dir);
+
+        let node_stderr_most_recent = dataflow
+            .node_stderr_most_recent
+            .entry(node_id.clone())
+            .or_insert_with(|| Arc::new(ArrayQueue::new(STDERR_LOG_LINES_MAX)))
+            .clone();
+
+        let mut logger = self
+            .logger
+            .for_dataflow(dataflow_id)
+            .for_node(node_id.clone());
+
+        // Prepare the node (same flow as spawn_dataflow but for a single node)
+        let prepared_future = spawner
+            .spawn_node(node, node_working_dir, node_stderr_most_recent, None, &mut logger)
+            .await
+            .wrap_err_with(|| format!("failed to prepare SM node `{node_id}`"))?;
+
+        let prepared = prepared_future
+            .await
+            .wrap_err_with(|| format!("failed to build SM node `{node_id}`"))?;
+
+        let dynamic_node = prepared.dynamic();
+        let spawn_logger = logger
+            .try_clone()
+            .await
+            .context("failed to clone logger for SM node spawn")?;
+        let running_node = prepared
+            .spawn(spawn_logger)
+            .await
+            .wrap_err_with(|| format!("failed to spawn SM node `{node_id}`"))?;
+
+        // Register in the dataflow (re-borrow after logger is done)
+        let dataflow = self
+            .running
+            .get_mut(&dataflow_id)
+            .ok_or_else(|| eyre::eyre!("dataflow {dataflow_id} disappeared during spawn"))?;
+
+        if let Some(ref abort_handle) = running_node.listener_abort_handle {
+            dataflow
+                ._listener_tasks
+                .push(ListenerTask(abort_handle.clone()));
+        }
+        dataflow
+            .running_nodes
+            .insert(node_id.clone(), running_node);
+
+        if dynamic_node {
+            dataflow.dynamic_nodes.insert(node_id.clone());
+        }
+
+        tracing::info!("[sm] spawned node `{node_id}` for state transition");
+        Ok(())
+    }
+
+    async fn stop_single_node(
+        &mut self,
+        dataflow_id: DataflowId,
+        node_id: &NodeId,
+    ) -> eyre::Result<()> {
+        let dataflow = self
+            .running
+            .get_mut(&dataflow_id)
+            .ok_or_else(|| eyre::eyre!("no running dataflow {dataflow_id}"))?;
+
+        // Mark as intentionally stopped so SpawnedNodeResult handler skips error handling
+        dataflow.intentionally_stopped.insert(node_id.clone());
+
+        // Disable restart before sending stop to prevent restart_loop from respawning
+        if let Some(running_node) = dataflow.running_nodes.get_mut(node_id) {
+            running_node.disable_restart();
+        }
+
+        // Send stop event
+        if let Some(tx) = dataflow.subscribe_channels.get(node_id) {
+            let _ = tx.send(Timestamped {
+                inner: NodeEvent::Stop,
+                timestamp: self.clock.new_timestamp(),
+            });
+        }
+
+        tracing::info!("[sm] sent stop to node `{node_id}`");
         Ok(())
     }
 
@@ -3004,6 +3425,26 @@ pub struct RunningDataflow {
     /// find_and_notify_local_receivers once per message, delivering duplicate events.
     handled_node_failed: BTreeSet<NodeId>,
 
+    /// State machine manager (None if no state machines in this dataflow)
+    state_machine_manager: Option<state_machine::StateMachineManager>,
+
+    /// Stored spawner for spawning nodes on state transitions.
+    spawner: Option<Spawner>,
+
+    /// SM-managed nodes not yet spawned (deferred at startup, consumed on state entry).
+    /// Keyed by NodeId. Kept after spawn so the node can be re-spawned on loop.
+    deferred_nodes: BTreeMap<NodeId, ResolvedNode>,
+
+    /// Base working directory for this dataflow (for computing node working dirs).
+    base_working_dir: PathBuf,
+
+    /// Per-node working directories (from build info, deploy config, etc.).
+    node_working_dirs: BTreeMap<NodeId, PathBuf>,
+
+    /// Nodes intentionally stopped by state machine transitions.
+    /// Checked to avoid treating SM-managed stops as errors.
+    intentionally_stopped: BTreeSet<NodeId>,
+
     node_stderr_most_recent: BTreeMap<NodeId, Arc<ArrayQueue<String>>>,
 
     publishers: BTreeMap<OutputId, zenoh::pubsub::Publisher<'static>>,
@@ -3054,6 +3495,12 @@ impl RunningDataflow {
             publishers: Default::default(),
             finished_tx,
             publish_all_messages_to_zenoh: dataflow_descriptor.debug.publish_all_messages_to_zenoh,
+            state_machine_manager: None,
+            spawner: None,
+            deferred_nodes: BTreeMap::new(),
+            base_working_dir: PathBuf::new(),
+            node_working_dirs: BTreeMap::new(),
+            intentionally_stopped: BTreeSet::new(),
             descriptor: dataflow_descriptor,
         }
     }
@@ -3111,6 +3558,30 @@ impl RunningDataflow {
             let (task, handle) = task.remote_handle();
             tokio::spawn(task);
             self._timer_handles.insert(interval, handle);
+        }
+
+        // Spawn SM timer check task if state machines are present
+        if self.state_machine_manager.is_some() {
+            let events_tx = events_tx.clone();
+            let dataflow_id = self.id;
+            let clock = clock.clone();
+            let sm_timer_task = async move {
+                let mut interval_stream = tokio::time::interval(Duration::from_millis(100));
+                loop {
+                    interval_stream.tick().await;
+                    let event = Timestamped {
+                        inner: Event::StateMachineTimerCheck { dataflow_id },
+                        timestamp: clock.new_timestamp(),
+                    };
+                    if events_tx.send(event).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let (task, handle) = sm_timer_task.remote_handle();
+            tokio::spawn(task);
+            // Store with a special sentinel duration to ensure cleanup on drop
+            self._timer_handles.insert(Duration::from_nanos(1), handle);
         }
 
         Ok(())
@@ -3307,6 +3778,10 @@ pub enum Event {
         dataflow_id: Uuid,
         node_id: NodeId,
     },
+    /// Periodic state machine timer check
+    StateMachineTimerCheck {
+        dataflow_id: DataflowId,
+    },
 }
 
 impl From<DoraEvent> for Event {
@@ -3333,6 +3808,7 @@ impl Event {
             Event::BuildDataflowResult { .. } => "BuildDataflowResult",
             Event::SpawnDataflowResult { .. } => "SpawnDataflowResult",
             Event::NodeStopped { .. } => "NodeStopped",
+            Event::StateMachineTimerCheck { .. } => "StateMachineTimerCheck",
         }
     }
 }

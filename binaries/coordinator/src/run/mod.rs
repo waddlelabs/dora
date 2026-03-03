@@ -81,6 +81,28 @@ pub(super) fn plan_dataflow(
         }
     }
 
+    // Validate that all nodes managed by a single state machine are on the same daemon.
+    if let Some(machines) = &dataflow.state_machines {
+        for machine in machines {
+            let managed: BTreeSet<&String> = machine
+                .states
+                .values()
+                .flat_map(|s| s.nodes.iter())
+                .collect();
+            let daemons_for_machine: BTreeSet<&DaemonId> = managed
+                .iter()
+                .filter_map(|n| node_to_daemon.get(&NodeId::from((*n).clone())))
+                .collect();
+            if daemons_for_machine.len() > 1 {
+                bail!(
+                    "state machine `{}` has nodes on multiple daemons; \
+                     all nodes in a state machine must be on the same daemon",
+                    machine.id
+                );
+            }
+        }
+    }
+
     Ok(DataflowPlan {
         uuid,
         daemons,

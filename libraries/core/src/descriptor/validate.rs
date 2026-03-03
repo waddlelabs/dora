@@ -6,7 +6,10 @@ use crate::{
 
 use dora_message::{
     config::{Input, InputMapping, UserInputMapping},
-    descriptor::{CoreNodeKind, DYNAMIC_SOURCE, OperatorSource, ResolvedNode, SHELL_SOURCE},
+    descriptor::{
+        CoreNodeKind, DYNAMIC_SOURCE, OperatorSource, ResolvedNode, SHELL_SOURCE,
+        StateMachineDescriptor, TriggerExpr,
+    },
     id::{DataId, NodeId, OperatorId},
 };
 use eyre::{Context, bail, eyre};
@@ -151,6 +154,11 @@ pub fn check_dataflow(
         }
     }
 
+    // Validate state machine definitions
+    if let Some(machines) = &dataflow.state_machines {
+        check_state_machines(machines, &nodes, &mut errors);
+    }
+
     if has_python_operator {
         if let Err(err) = check_python_runtime() {
             errors.push(format!("{err}"));
@@ -255,6 +263,251 @@ fn check_input(
         }
     };
     Ok(())
+}
+
+fn check_state_machines(
+    machines: &[StateMachineDescriptor],
+    nodes: &BTreeMap<NodeId, super::ResolvedNode>,
+    errors: &mut Vec<String>,
+) {
+    use std::collections::{BTreeSet, HashSet};
+
+    let node_ids: BTreeSet<&str> = nodes.keys().map(|n| n.as_ref()).collect();
+    let mut all_managed_nodes: HashSet<(&str, &str)> = HashSet::new(); // (machine_id, node_id)
+
+    for machine in machines {
+        let machine_id = &machine.id;
+        let state_ids: BTreeSet<&str> = machine.states.keys().map(|s| s.as_str()).collect();
+
+        // initial_state must exist
+        if !state_ids.contains(machine.initial_state.as_str()) {
+            errors.push(format!(
+                "state machine `{machine_id}`: initial_state `{}` does not exist in states",
+                machine.initial_state
+            ));
+        }
+
+        // Collect variable names for guard validation
+        let variable_names: BTreeSet<&str> = machine
+            .variables
+            .as_ref()
+            .map(|v| v.keys().map(|k| k.as_str()).collect())
+            .unwrap_or_default();
+
+        for (state_id, state) in &machine.states {
+            // All node IDs in state.nodes must exist in the dataflow
+            for node_name in &state.nodes {
+                if !node_ids.contains(node_name.as_str()) {
+                    errors.push(format!(
+                        "state machine `{machine_id}`, state `{state_id}`: \
+                         node `{node_name}` does not exist in dataflow nodes"
+                    ));
+                }
+                // Check node is not managed by another machine
+                if !all_managed_nodes.insert((machine_id, node_name)) {
+                    // Already in this machine (duplicate) — that's fine (shared across states)
+                } else {
+                    // Check against other machines
+                    for other in machines {
+                        if other.id == *machine_id {
+                            continue;
+                        }
+                        let other_manages = other
+                            .states
+                            .values()
+                            .any(|s| s.nodes.iter().any(|n| n == node_name));
+                        if other_manages {
+                            errors.push(format!(
+                                "node `{node_name}` is managed by both state machine \
+                                 `{machine_id}` and `{}`",
+                                other.id
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Validate transitions
+            if let Some(transitions) = &state.transitions {
+                for (i, t) in transitions.iter().enumerate() {
+                    if !state_ids.contains(t.to.as_str()) {
+                        errors.push(format!(
+                            "state machine `{machine_id}`, state `{state_id}`, \
+                             transition[{i}]: target state `{}` does not exist",
+                            t.to
+                        ));
+                    }
+                    validate_trigger(
+                        &t.trigger,
+                        &node_ids,
+                        &variable_names,
+                        machine_id,
+                        state_id,
+                        &format!("transition[{i}]"),
+                        errors,
+                    );
+                    if let Some(guard) = &t.guard {
+                        if !variable_names.contains(guard.variable.as_str()) {
+                            errors.push(format!(
+                                "state machine `{machine_id}`, state `{state_id}`, \
+                                 transition[{i}]: guard references unknown variable `{}`",
+                                guard.variable
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Validate entry_triggers
+            if let Some(entry_triggers) = &state.entry_triggers {
+                for (i, et) in entry_triggers.iter().enumerate() {
+                    validate_trigger(
+                        &et.trigger,
+                        &node_ids,
+                        &variable_names,
+                        machine_id,
+                        state_id,
+                        &format!("entry_trigger[{i}]"),
+                        errors,
+                    );
+                    if let Some(from_states) = &et.from {
+                        for from in from_states {
+                            if !state_ids.contains(from.as_str()) {
+                                errors.push(format!(
+                                    "state machine `{machine_id}`, state `{state_id}`, \
+                                     entry_trigger[{i}]: from state `{from}` does not exist"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Validate error_policy.transition_to
+            if let Some(ep) = &state.error_policy {
+                if let Some(to) = &ep.transition_to {
+                    if !state_ids.contains(to.as_str()) {
+                        errors.push(format!(
+                            "state machine `{machine_id}`, state `{state_id}`: \
+                             error_policy.transition_to `{to}` does not exist"
+                        ));
+                    }
+                }
+            }
+
+            // Validate timeout.transition_to
+            if let Some(timeout) = &state.timeout {
+                if let Some(to) = &timeout.transition_to {
+                    if !state_ids.contains(to.as_str()) {
+                        errors.push(format!(
+                            "state machine `{machine_id}`, state `{state_id}`: \
+                             timeout.transition_to `{to}` does not exist"
+                        ));
+                    }
+                }
+            }
+
+            // Validate on_enter.reset_vars
+            if let Some(on_enter) = &state.on_enter {
+                if let Some(reset_vars) = &on_enter.reset_vars {
+                    for var in reset_vars {
+                        if !variable_names.contains(var.as_str()) {
+                            errors.push(format!(
+                                "state machine `{machine_id}`, state `{state_id}`: \
+                                 on_enter.reset_vars references unknown variable `{var}`"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Validate machine-level timeout.transition_to
+        if let Some(timeout) = &machine.timeout {
+            if let Some(to) = &timeout.transition_to {
+                if !state_ids.contains(to.as_str()) {
+                    errors.push(format!(
+                        "state machine `{machine_id}`: \
+                         timeout.transition_to `{to}` does not exist"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Recursively validate trigger expressions.
+fn validate_trigger(
+    trigger: &TriggerExpr,
+    node_ids: &std::collections::BTreeSet<&str>,
+    variable_names: &std::collections::BTreeSet<&str>,
+    machine_id: &str,
+    state_id: &str,
+    context: &str,
+    errors: &mut Vec<String>,
+) {
+    match trigger {
+        TriggerExpr::Completion(ct) => {
+            if !node_ids.contains(ct.completion.as_str()) {
+                errors.push(format!(
+                    "state machine `{machine_id}`, state `{state_id}`, {context}: \
+                     completion trigger references unknown node `{}`",
+                    ct.completion
+                ));
+            }
+        }
+        TriggerExpr::Event(et) => {
+            // source is "node-id/output_name" or "node-id" — validate node part
+            let node_part = et
+                .event
+                .source
+                .split('/')
+                .next()
+                .unwrap_or(&et.event.source);
+            if !node_ids.contains(node_part) && !node_part.contains("system") {
+                errors.push(format!(
+                    "state machine `{machine_id}`, state `{state_id}`, {context}: \
+                     event trigger source node `{node_part}` does not exist"
+                ));
+            }
+        }
+        TriggerExpr::Variable(vt) => {
+            if !variable_names.contains(vt.variable.variable.as_str()) {
+                errors.push(format!(
+                    "state machine `{machine_id}`, state `{state_id}`, {context}: \
+                     variable trigger references unknown variable `{}`",
+                    vt.variable.variable
+                ));
+            }
+        }
+        TriggerExpr::Timer(_) => {}
+        TriggerExpr::All(at) => {
+            for (i, child) in at.all.iter().enumerate() {
+                validate_trigger(
+                    child,
+                    node_ids,
+                    variable_names,
+                    machine_id,
+                    state_id,
+                    &format!("{context}.child[{i}]"),
+                    errors,
+                );
+            }
+        }
+        TriggerExpr::Any(at) => {
+            for (i, child) in at.any.iter().enumerate() {
+                validate_trigger(
+                    child,
+                    node_ids,
+                    variable_names,
+                    machine_id,
+                    state_id,
+                    &format!("{context}.child[{i}]"),
+                    errors,
+                );
+            }
+        }
+    }
 }
 
 fn check_python_runtime() -> eyre::Result<()> {

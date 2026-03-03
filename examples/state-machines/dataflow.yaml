@@ -1,0 +1,295 @@
+# State Machine Example: Two-Phase Object Search
+#
+# A camera scans the scene in two phases:
+#   1. Find a person, verify the detection is stable
+#   2. Find a bottle (or other object), then finish
+#
+# The state machine controls which nodes are active at each phase.
+# The webcam and detector are shared across detection states, but the
+# verifier only runs during confirmation. The plot node is NOT managed
+# by the state machine — it runs the entire time to show what's happening.
+#
+# Flow:
+#   warmup ──> detect_person ──> verify_person ──> search_object ──> done
+#                   ^                  |                  |
+#                   |                  v                  v
+#                   +──── (timeout) ───+          error_recovery
+#
+# Set SIMULATE=1 to run without a camera or YOLO model.
+
+state_machines:
+  - id: object-search
+    name: Two-Phase Object Search
+    description: Find a person, confirm the detection, then find a nearby object.
+    initial_state: warmup
+
+    states:
+      warmup:
+        id: warmup
+        name: Camera Warm-Up
+        description: Probe for a working camera and let it auto-expose.
+        nodes:
+          - probe_webcam
+          - webcam
+        on_enter:
+          actions:
+            - log: "Probing for cameras and warming up..."
+        transitions:
+          - to: detect_person
+            trigger:
+              timer:
+                value: 2
+                unit: s
+            actions:
+              - log: "Camera ready — starting person detection"
+        timeout:
+          duration:
+            value: 10
+            unit: s
+          transition_to: error_recovery
+
+      detect_person:
+        id: detect_person
+        name: Detect Person
+        description: Run YOLO to find a person in the scene.
+        nodes:
+          - webcam
+          - detector
+        on_enter:
+          actions:
+            - set_variable:
+                name: target
+                value: "person"
+            - log: "Scanning for a person..."
+        transitions:
+          - to: verify_person
+            trigger:
+              event:
+                source: detector/person_found
+            priority: 10
+            actions:
+              - log: "Person spotted — verifying detection"
+          - to: error_recovery
+            trigger:
+              timer:
+                value: 30
+                unit: s
+            priority: 1
+            actions:
+              - log: "No person found within 30s"
+        error_policy:
+          retry:
+            max_attempts: 2
+            backoff:
+              value: 1
+              unit: s
+          transition_to: error_recovery
+
+      verify_person:
+        id: verify_person
+        name: Verify Person Detection
+        description: Confirm the person detection is stable over several frames.
+        nodes:
+          - webcam
+          - detector
+          - verifier
+        on_enter:
+          actions:
+            - log: "Verifying person detection (need 3 consecutive frames)..."
+        transitions:
+          - to: search_object
+            trigger:
+              completion: verifier
+            priority: 10
+            actions:
+              - set_variable:
+                  name: person_confirmed
+                  value: true
+              - log: "Person confirmed! Now searching for a bottle..."
+        on_exit:
+          - log: "Verification complete"
+        timeout:
+          duration:
+            value: 10
+            unit: s
+          transition_to: detect_person
+          actions:
+            - log: "Verification timed out — detection was unstable"
+
+      search_object:
+        id: search_object
+        name: Search for Object
+        description: With the person confirmed, now look for a bottle nearby.
+        nodes:
+          - webcam
+          - detector
+        on_enter:
+          actions:
+            - set_variable:
+                name: target
+                value: "bottle"
+            - log: "Scanning for a bottle..."
+            - emit_event:
+                topic: system/status
+                payload:
+                  phase: "searching for bottle"
+                  person_confirmed: true
+        transitions:
+          - to: done
+            trigger:
+              event:
+                source: detector/object_found
+            priority: 10
+            actions:
+              - set_variable:
+                  name: object_found
+                  value: true
+              - log: "Bottle found! Task complete."
+          - to: error_recovery
+            trigger:
+              timer:
+                value: 10
+                unit: s
+            priority: 1
+            actions:
+              - log: "No bottle found within 10s"
+        timeout:
+          duration:
+            value: 10
+            unit: s
+          transition_to: error_recovery
+
+      done:
+        id: done
+        name: Task Complete
+        description: Both targets found.
+        nodes: []
+        on_enter:
+          actions:
+            - emit_event:
+                topic: system/task_complete
+                payload:
+                  success: true
+            - log: "Both targets found — task complete!"
+
+      error_recovery:
+        id: error_recovery
+        name: Error Recovery
+        description: Handle timeouts and failures.
+        nodes: []
+        on_enter:
+          actions:
+            - log: "Entering error recovery..."
+            - emit_event:
+                topic: system/error
+                payload:
+                  needs_attention: true
+        transitions:
+          - to: detect_person
+            trigger:
+              timer:
+                value: 3
+                unit: s
+            guard:
+              variable: retry_count
+              op: "<"
+              value: 3
+            priority: 10
+            actions:
+              - set_variable:
+                  name: retry_count
+                  value: 1
+              - log: "Retrying from detect_person..."
+          - to: done
+            trigger:
+              timer:
+                value: 3
+                unit: s
+            guard:
+              variable: retry_count
+              op: ">="
+              value: 3
+            priority: 5
+            actions:
+              - log: "Max retries exhausted — giving up"
+        entry_triggers:
+          - trigger:
+              event:
+                source: plot/user_quit
+            from:
+              - detect_person
+              - verify_person
+              - search_object
+            priority: 100
+            actions:
+              - log: "User pressed 'q' — stopping"
+
+    variables:
+      retry_count: 0
+      person_confirmed: false
+      object_found: false
+      target: "person"
+
+    on_complete:
+      loop: false
+      actions:
+        - log: "State machine finished"
+
+    timeout:
+      duration:
+        value: 2
+        unit: min
+      transition_to: error_recovery
+      actions:
+        - log: "Global timeout exceeded"
+
+nodes:
+  - id: probe_webcam
+    operator:
+      python: probe_webcam.py
+      inputs:
+        tick: dora/timer/millis/500
+      outputs:
+        - camera_ready
+
+  - id: webcam
+    operator:
+      build: pip install -r requirements.txt
+      python: webcam.py
+      inputs:
+        tick: dora/timer/millis/50
+        camera_index: probe_webcam/camera_ready
+      outputs:
+        - image
+
+  - id: detector
+    operator:
+      build: pip install -r requirements.txt
+      python: detector.py
+      inputs:
+        image: webcam/image
+      outputs:
+        - bbox
+        - person_found
+        - object_found
+
+  - id: verifier
+    operator:
+      build: pip install -r requirements.txt
+      python: verifier.py
+      inputs:
+        bbox: detector/bbox
+      outputs:
+        - confirmed
+
+  # Plot is NOT managed by the state machine — it runs the whole time
+  # and displays whatever data is available.
+  - id: plot
+    operator:
+      build: pip install -r requirements.txt
+      python: plot.py
+      inputs:
+        image: webcam/image
+        bbox: detector/bbox
+      outputs:
+        - user_quit
