@@ -8,6 +8,7 @@ Outputs:
 Set SIMULATE=1 to generate fake detections without the YOLO model.
 """
 
+import json
 import os
 
 import numpy as np
@@ -21,7 +22,7 @@ SIMULATE = os.getenv("SIMULATE", "0") == "1"
 
 # COCO class indices
 PERSON_CLASS = 0
-BOTTLE_CLASS = 39
+BOOK_CLASS = 73
 
 LABELS = [
     "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train",
@@ -50,9 +51,21 @@ class Operator:
 
     def __init__(self):
         self.frame_count = 0
+        self.target = os.getenv("SM_TARGET", "person")
 
     def on_event(self, dora_event, send_output) -> DoraStatus:
         if dora_event["type"] == "INPUT":
+            if dora_event["id"] == "set_target":
+                raw = bytes(dora_event["value"].to_numpy())
+                try:
+                    payload = json.loads(raw)
+                    self.target = payload.get("target", self.target)
+                    self.frame_count = 0
+                    print(f"detector: target set to '{self.target}'")
+                except (json.JSONDecodeError, KeyError):
+                    pass
+                return DoraStatus.CONTINUE
+
             self.frame_count += 1
 
             if SIMULATE:
@@ -84,37 +97,39 @@ class Operator:
         )
         send_output("bbox", pa.array(arrays.ravel()), dora_event["metadata"])
 
-        # Check for person
-        for i in range(len(label)):
-            if int(label[i]) == PERSON_CLASS and conf[i] > CONFIDENCE_THRESHOLD:
-                name = LABELS[PERSON_CLASS]
-                print(f"detector: person detected (conf={conf[i]:.2f})")
-                send_output(
-                    "person_found",
-                    pa.array([name]),
-                    dora_event["metadata"],
-                )
-                break
+        # Check for person (only when target is "person")
+        if self.target == "person":
+            for i in range(len(label)):
+                if int(label[i]) == PERSON_CLASS and conf[i] > CONFIDENCE_THRESHOLD:
+                    name = LABELS[PERSON_CLASS]
+                    print(f"detector: person detected (conf={conf[i]:.2f})")
+                    send_output(
+                        "person_found",
+                        pa.array([name]),
+                        dora_event["metadata"],
+                    )
+                    break
 
-        # Check for non-person objects (bottle, cup, etc.)
-        for i in range(len(label)):
-            cls = int(label[i])
-            if cls != PERSON_CLASS and conf[i] > CONFIDENCE_THRESHOLD:
-                name = LABELS[cls] if cls < len(LABELS) else f"class_{cls}"
-                print(f"detector: {name} detected (conf={conf[i]:.2f})")
-                send_output(
-                    "object_found",
-                    pa.array([name]),
-                    dora_event["metadata"],
-                )
-                break
+        # Check for non-person objects (only when target is "book")
+        if self.target == "book":
+            for i in range(len(label)):
+                cls = int(label[i])
+                if cls != PERSON_CLASS and conf[i] > CONFIDENCE_THRESHOLD:
+                    name = LABELS[cls] if cls < len(LABELS) else f"class_{cls}"
+                    print(f"detector: {name} detected (conf={conf[i]:.2f})")
+                    send_output(
+                        "object_found",
+                        pa.array([name]),
+                        dora_event["metadata"],
+                    )
+                    break
 
     def _simulate(self, send_output, metadata):
         """Fake detections on a schedule for testing without a camera."""
         n = self.frame_count
         cx, cy = CAMERA_WIDTH // 2, CAMERA_HEIGHT // 2
 
-        if 5 <= n <= 30:
+        if self.target == "person" and n >= 5:
             # Simulate seeing a person
             bbox = np.array(
                 [[cx - 60, cy - 80, cx + 60, cy + 80, 0.85, PERSON_CLASS]]
@@ -125,13 +140,13 @@ class Operator:
                 print("detector: [sim] person detected (conf=0.85)")
             send_output("person_found", pa.array(["person"]), metadata)
 
-        if n >= 25:
-            # Simulate seeing a bottle after a delay
+        if self.target == "book" and n >= 5:
+            # Simulate seeing a book
             bbox = np.array(
-                [[cx + 80, cy - 30, cx + 120, cy + 30, 0.72, BOTTLE_CLASS]]
+                [[cx + 80, cy - 30, cx + 120, cy + 30, 0.72, BOOK_CLASS]]
             )
             send_output("bbox", pa.array(bbox.ravel()), metadata)
 
-            if n == 25:
-                print("detector: [sim] bottle detected (conf=0.72)")
-            send_output("object_found", pa.array(["bottle"]), metadata)
+            if n == 5:
+                print("detector: [sim] book detected (conf=0.72)")
+            send_output("object_found", pa.array(["book"]), metadata)

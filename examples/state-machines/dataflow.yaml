@@ -2,7 +2,7 @@
 #
 # A camera scans the scene in two phases:
 #   1. Find a person, verify the detection is stable
-#   2. Find a bottle (or other object), then finish
+#   2. Find a book (or other object), then finish
 #
 # The state machine controls which nodes are active at each phase.
 # The webcam and detector are shared across detection states, but the
@@ -60,6 +60,10 @@ state_machines:
             - set_variable:
                 name: target
                 value: "person"
+            - emit_event:
+                topic: object-search/set_target
+                payload:
+                  target: "person"
             - log: "Scanning for a person..."
         transitions:
           - to: verify_person
@@ -105,7 +109,7 @@ state_machines:
               - set_variable:
                   name: person_confirmed
                   value: true
-              - log: "Person confirmed! Now searching for a bottle..."
+              - log: "Person confirmed! Now searching for a book..."
         on_exit:
           - log: "Verification complete"
         timeout:
@@ -119,7 +123,7 @@ state_machines:
       search_object:
         id: search_object
         name: Search for Object
-        description: With the person confirmed, now look for a bottle nearby.
+        description: With the person confirmed, now look for a book nearby.
         nodes:
           - webcam
           - detector
@@ -127,12 +131,16 @@ state_machines:
           actions:
             - set_variable:
                 name: target
-                value: "bottle"
-            - log: "Scanning for a bottle..."
+                value: "book"
+            - emit_event:
+                topic: object-search/set_target
+                payload:
+                  target: "book"
+            - log: "Scanning for a book..."
             - emit_event:
                 topic: system/status
                 payload:
-                  phase: "searching for bottle"
+                  phase: "searching for book"
                   person_confirmed: true
         transitions:
           - to: done
@@ -144,7 +152,7 @@ state_machines:
               - set_variable:
                   name: object_found
                   value: true
-              - log: "Bottle found! Task complete."
+              - log: "Book found! Task complete."
           - to: error_recovery
             trigger:
               timer:
@@ -152,7 +160,7 @@ state_machines:
                 unit: s
             priority: 1
             actions:
-              - log: "No bottle found within 10s"
+              - log: "No book found within 10s"
         timeout:
           duration:
             value: 10
@@ -268,6 +276,7 @@ nodes:
       python: detector.py
       inputs:
         image: webcam/image
+        set_target: object-search/set_target
       outputs:
         - bbox
         - person_found

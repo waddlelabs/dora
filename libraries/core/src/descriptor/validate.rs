@@ -13,7 +13,11 @@ use dora_message::{
     id::{DataId, NodeId, OperatorId},
 };
 use eyre::{Context, bail, eyre};
-use std::{collections::BTreeMap, path::Path, process::Command};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    process::Command,
+};
 use tracing::info;
 
 use super::{Descriptor, DescriptorExt, resolve_path};
@@ -28,6 +32,27 @@ pub fn check_dataflow(
     let nodes = dataflow.resolve_aliases_and_set_defaults()?;
     let mut has_python_operator = false;
     let mut errors: Vec<String> = Vec::new();
+
+    // Collect state machine IDs as virtual node sources
+    let mut sm_ids: BTreeSet<String> = BTreeSet::new();
+    if let Some(machines) = &dataflow.state_machines {
+        for machine in machines {
+            // Check for duplicate SM ids
+            if !sm_ids.insert(machine.id.clone()) {
+                errors.push(format!(
+                    "duplicate state machine id `{}`",
+                    machine.id
+                ));
+            }
+            // Check SM id doesn't collide with a real node id
+            if nodes.contains_key(&NodeId::from(machine.id.clone())) {
+                errors.push(format!(
+                    "state machine id `{}` conflicts with a node id",
+                    machine.id
+                ));
+            }
+        }
+    }
 
     // check that nodes and operators exist
     for node in nodes.values() {
@@ -122,7 +147,8 @@ pub fn check_dataflow(
         match &node.kind {
             descriptor::CoreNodeKind::Custom(custom_node) => {
                 for (input_id, input) in &custom_node.run_config.inputs {
-                    if let Err(err) = check_input(input, &nodes, &format!("{}/{input_id}", node.id))
+                    if let Err(err) =
+                        check_input(input, &nodes, &format!("{}/{input_id}", node.id), &sm_ids)
                     {
                         errors.push(format!("{err}"));
                     }
@@ -135,6 +161,7 @@ pub fn check_dataflow(
                             input,
                             &nodes,
                             &format!("{}/{}/{input_id}", operator_definition.id, node.id),
+                            &sm_ids,
                         ) {
                             errors.push(format!("{err}"));
                         }
@@ -220,9 +247,13 @@ fn check_input(
     input: &Input,
     nodes: &BTreeMap<NodeId, super::ResolvedNode>,
     input_id_str: &str,
+    sm_ids: &BTreeSet<String>,
 ) -> Result<(), eyre::ErrReport> {
     match &input.mapping {
         InputMapping::Timer { interval: _ } => {}
+        InputMapping::User(UserInputMapping { source, output: _ }) if sm_ids.contains(source.as_ref()) => {
+            // SM virtual node — skip output validation (SM topics are dynamic)
+        }
         InputMapping::User(UserInputMapping { source, output }) => {
             let source_node = nodes.values().find(|n| &n.id == source).ok_or_else(|| {
                 eyre!("source node `{source}` mapped to input `{input_id_str}` does not exist",)
@@ -270,9 +301,10 @@ fn check_state_machines(
     nodes: &BTreeMap<NodeId, super::ResolvedNode>,
     errors: &mut Vec<String>,
 ) {
-    use std::collections::{BTreeSet, HashSet};
+    use std::collections::HashSet;
 
     let node_ids: BTreeSet<&str> = nodes.keys().map(|n| n.as_ref()).collect();
+    let sm_ids: BTreeSet<String> = machines.iter().map(|m| m.id.clone()).collect();
     let mut all_managed_nodes: HashSet<(&str, &str)> = HashSet::new(); // (machine_id, node_id)
 
     for machine in machines {
@@ -341,6 +373,7 @@ fn check_state_machines(
                         &t.trigger,
                         &node_ids,
                         &variable_names,
+                        &sm_ids,
                         machine_id,
                         state_id,
                         &format!("transition[{i}]"),
@@ -365,6 +398,7 @@ fn check_state_machines(
                         &et.trigger,
                         &node_ids,
                         &variable_names,
+                        &sm_ids,
                         machine_id,
                         state_id,
                         &format!("entry_trigger[{i}]"),
@@ -439,8 +473,9 @@ fn check_state_machines(
 /// Recursively validate trigger expressions.
 fn validate_trigger(
     trigger: &TriggerExpr,
-    node_ids: &std::collections::BTreeSet<&str>,
-    variable_names: &std::collections::BTreeSet<&str>,
+    node_ids: &BTreeSet<&str>,
+    variable_names: &BTreeSet<&str>,
+    sm_ids: &BTreeSet<String>,
     machine_id: &str,
     state_id: &str,
     context: &str,
@@ -464,7 +499,10 @@ fn validate_trigger(
                 .split('/')
                 .next()
                 .unwrap_or(&et.event.source);
-            if !node_ids.contains(node_part) && !node_part.contains("system") {
+            if !node_ids.contains(node_part)
+                && !node_part.contains("system")
+                && !sm_ids.contains(node_part)
+            {
                 errors.push(format!(
                     "state machine `{machine_id}`, state `{state_id}`, {context}: \
                      event trigger source node `{node_part}` does not exist"
@@ -487,6 +525,7 @@ fn validate_trigger(
                     child,
                     node_ids,
                     variable_names,
+                    sm_ids,
                     machine_id,
                     state_id,
                     &format!("{context}.child[{i}]"),
@@ -500,6 +539,7 @@ fn validate_trigger(
                     child,
                     node_ids,
                     variable_names,
+                    sm_ids,
                     machine_id,
                     state_id,
                     &format!("{context}.child[{i}]"),

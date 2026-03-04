@@ -28,7 +28,7 @@ use dora_message::{
     daemon_to_daemon::InterDaemonEvent,
     daemon_to_node::{DaemonReply, NodeConfig, NodeDropEvent, NodeEvent},
     descriptor::{NodeSource, RestartPolicy},
-    metadata::{self, ArrowTypeInfo},
+    metadata::{self, ArrowTypeInfo, BufferOffset},
     node_to_daemon::{DynamicNodeEvent, Timestamped},
 };
 use dora_node_api::{Parameter, arrow::datatypes::DataType};
@@ -1426,10 +1426,13 @@ impl Daemon {
                         .state_machine_manager
                         .as_ref()
                         .map_or(false, |sm| sm.is_managed(&node.id));
-                    if is_managed && !active.contains(&node.id) {
-                        // Defer — will be started on state transition
-                        dataflow.deferred_nodes.insert(node.id.clone(), node);
-                        continue;
+                    if is_managed {
+                        // Store in deferred_nodes for potential re-spawn on later transitions
+                        dataflow.deferred_nodes.insert(node.id.clone(), node.clone());
+                        if !active.contains(&node.id) {
+                            // Not in the initial state — skip spawning now
+                            continue;
+                        }
                     }
                 }
 
@@ -2637,6 +2640,13 @@ impl Daemon {
 
                 drop(logger);
 
+                // Check if this node stop was intentionally triggered by a state machine
+                // (must happen BEFORE error propagation to avoid sending spurious NodeFailed)
+                let intentionally_stopped = self
+                    .running
+                    .get(&dataflow_id)
+                    .map_or(false, |d| d.intentionally_stopped.contains(&node_id));
+
                 // Propagate error to downstream nodes only for genuine user-code failures,
                 // even if the node will be restarted (downstream should know about failures).
                 // Cascading errors (caused by a previously failed node), grace-duration
@@ -2644,34 +2654,36 @@ impl Daemon {
                 // - Cascading: downstream nodes already received a NodeFailed for the root cause.
                 // - GraceDuration: this is dora operational behaviour, not a user-code error.
                 // - FailedToSpawn: the node never ran, so its outputs were never open.
-                if let Err(node_error) = &node_result {
-                    if matches!(node_error.cause, NodeErrorCause::Other { .. }) {
-                        let error_message = format!("{node_error}");
-                        if let Err(err) = self
-                            .send_node_failed_events(dataflow_id, node_id.clone(), error_message)
-                            .await
-                        {
-                            tracing::warn!(
-                                "Failed to propagate error for node {}/{}: {err:?}",
-                                dataflow_id,
-                                node_id
-                            );
+                // - IntentionallyStopped: SM-managed kill during state transition.
+                if !intentionally_stopped {
+                    if let Err(node_error) = &node_result {
+                        if matches!(node_error.cause, NodeErrorCause::Other { .. }) {
+                            let error_message = format!("{node_error}");
+                            if let Err(err) = self
+                                .send_node_failed_events(
+                                    dataflow_id,
+                                    node_id.clone(),
+                                    error_message,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    "Failed to propagate error for node {}/{}: {err:?}",
+                                    dataflow_id,
+                                    node_id
+                                );
+                            }
                         }
                     }
                 }
 
-                // Check if this node stop was intentionally triggered by a state machine
-                let intentionally_stopped = self
-                    .running
-                    .get(&dataflow_id)
-                    .map_or(false, |d| d.intentionally_stopped.contains(&node_id));
-
                 if intentionally_stopped {
                     // SM-managed stop — don't treat as error, don't restart.
-                    // Remove from running_nodes so the node can be cleanly re-spawned later.
+                    // Do NOT remove from running_nodes: the node may already have been
+                    // re-spawned by a state transition, and removing it would kill the
+                    // replacement process.
                     if let Some(dataflow) = self.running.get_mut(&dataflow_id) {
                         dataflow.intentionally_stopped.remove(&node_id);
-                        dataflow.running_nodes.remove(&node_id);
                     }
                 } else if !restart {
                     // Feed completion/error to state machine
@@ -2856,19 +2868,29 @@ impl Daemon {
         let node_id = NodeId::from(source_node_str.to_string());
         let output_id = DataId::from(output_str.to_string());
 
-        let data = payload.map(|p| {
-            let json_str = serde_json::to_string(p).unwrap_or_default();
-            DataMessage::Vec(AVec::from_slice(1, json_str.as_bytes()))
-        });
+        let (data, data_len) = match payload {
+            Some(p) => {
+                let json_str = serde_json::to_string(p).unwrap_or_default();
+                let len = json_str.len();
+                (
+                    Some(DataMessage::Vec(AVec::from_slice(1, json_str.as_bytes()))),
+                    len,
+                )
+            }
+            None => (None, 0),
+        };
 
         let type_info = if data.is_some() {
             ArrowTypeInfo {
-                data_type: DataType::Utf8,
-                len: 1,
+                data_type: DataType::UInt8,
+                len: data_len,
                 null_count: 0,
                 validity: None,
                 offset: 0,
-                buffer_offsets: vec![],
+                buffer_offsets: vec![BufferOffset {
+                    offset: 0,
+                    len: data_len,
+                }],
                 child_data: vec![],
             }
         } else {
@@ -2925,6 +2947,17 @@ impl Daemon {
                     }
                 }
             }
+        }
+
+        // If a previous instance is still running (e.g. still draining its event
+        // stream after receiving stop), drop it now so it gets killed before we
+        // spawn the replacement.  Mark it as intentionally stopped so the exit
+        // handler doesn't treat the SIGKILL as an unexpected failure.
+        if dataflow.running_nodes.contains_key(node_id) {
+            dataflow.intentionally_stopped.insert(node_id.clone());
+            let old = dataflow.running_nodes.remove(node_id);
+            drop(old);
+            tokio::task::yield_now().await;
         }
 
         let spawner = dataflow

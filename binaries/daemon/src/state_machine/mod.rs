@@ -238,6 +238,19 @@ impl StateMachineManager {
         transition: &PendingTransition,
     ) -> Option<TransitionResult> {
         let runtime = self.machines.get_mut(&transition.machine_id)?;
+
+        // Guard: skip stale transitions (machine already moved to a different state)
+        if runtime.current_state != transition.from_state {
+            warn!(
+                "[sm:{}] skipping stale transition {} -> {} (current state is {})",
+                transition.machine_id,
+                transition.from_state,
+                transition.to_state,
+                runtime.current_state,
+            );
+            return None;
+        }
+
         let descriptor = &runtime.descriptor;
 
         let old_state = descriptor.states.get(&transition.from_state)?;
@@ -441,6 +454,32 @@ impl StateMachineManager {
                     let elapsed = runtime.state_entered_at.elapsed();
                     if elapsed >= timeout.duration.to_std_duration() {
                         if let Some(to) = &timeout.transition_to {
+                            // Skip self-transitions on timeouts to prevent infinite loops
+                            if *to != runtime.current_state {
+                                transitions.push(PendingTransition {
+                                    machine_id: machine_id.clone(),
+                                    from_state: runtime.current_state.clone(),
+                                    to_state: to.clone(),
+                                    transition_index: None,
+                                    is_entry_trigger: false,
+                                    is_timeout: true,
+                                    is_error_recovery: false,
+                                    event_data: None,
+                                    event_metadata: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Check machine timeout
+            if let Some(timeout) = &runtime.descriptor.timeout {
+                let elapsed = runtime.machine_started_at.elapsed();
+                if elapsed >= timeout.duration.to_std_duration() {
+                    if let Some(to) = &timeout.transition_to {
+                        // Skip self-transitions on timeouts to prevent infinite loops
+                        if *to != runtime.current_state {
                             transitions.push(PendingTransition {
                                 machine_id: machine_id.clone(),
                                 from_state: runtime.current_state.clone(),
@@ -453,26 +492,6 @@ impl StateMachineManager {
                                 event_metadata: None,
                             });
                         }
-                    }
-                }
-            }
-
-            // Check machine timeout
-            if let Some(timeout) = &runtime.descriptor.timeout {
-                let elapsed = runtime.machine_started_at.elapsed();
-                if elapsed >= timeout.duration.to_std_duration() {
-                    if let Some(to) = &timeout.transition_to {
-                        transitions.push(PendingTransition {
-                            machine_id: machine_id.clone(),
-                            from_state: runtime.current_state.clone(),
-                            to_state: to.clone(),
-                            transition_index: None,
-                            is_entry_trigger: false,
-                            is_timeout: true,
-                            is_error_recovery: false,
-                            event_data: None,
-                            event_metadata: None,
-                        });
                     }
                 }
             }
