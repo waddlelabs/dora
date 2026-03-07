@@ -1,10 +1,15 @@
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use dora_core::config::{NodeId, OperatorId};
 use dora_message::{
     BuildId,
     cli_to_coordinator::{BuildRequest, CliControl, StartRequest},
     common::DaemonId,
+    descriptor::{Descriptor, ResolvedNode},
     coordinator_to_cli::{
         CheckDataflowReply, DataflowIdAndName, DataflowInfo, DataflowList, DataflowListEntry,
         DataflowResult, DataflowStatus, NodeInfo, NodeMetricsInfo, StopDataflowReply, VersionInfo,
@@ -17,8 +22,9 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::{
-    build_dataflow, dataflow_result, handle_destroy, reload_dataflow, resolve_name, retrieve_logs,
-    start_dataflow, state::CoordinatorState, stop_dataflow,
+    build_dataflow, dataflow_result, handle_destroy, reload_dataflow, resolve_name,
+    restart_node_on_daemon, retrieve_logs, start_dataflow, state::CoordinatorState, stop_dataflow,
+    update_dataflow_on_daemons,
 };
 
 /// Helper to convert eyre errors to strings for tarpc.
@@ -185,6 +191,46 @@ impl CliControl for ControlServer {
         .await
         .map_err(err_to_string)?;
         Ok(dataflow_id)
+    }
+
+    async fn restart_node(
+        self,
+        _context: Context,
+        dataflow_id: Uuid,
+        node_id: NodeId,
+    ) -> Result<(), String> {
+        restart_node_on_daemon(
+            &self.state.running_dataflows,
+            dataflow_id,
+            node_id,
+            &self.state.daemon_connections,
+            self.state.clock.new_timestamp(),
+        )
+        .await
+        .map_err(err_to_string)
+    }
+
+    async fn update_dataflow(
+        self,
+        _context: Context,
+        dataflow_id: Uuid,
+        added_nodes: BTreeMap<NodeId, ResolvedNode>,
+        removed_nodes: BTreeSet<NodeId>,
+        modified_nodes: BTreeSet<NodeId>,
+        new_descriptor: Descriptor,
+    ) -> Result<(), String> {
+        update_dataflow_on_daemons(
+            &self.state.running_dataflows,
+            dataflow_id,
+            added_nodes,
+            removed_nodes,
+            modified_nodes,
+            new_descriptor,
+            &self.state.daemon_connections,
+            self.state.clock.new_timestamp(),
+        )
+        .await
+        .map_err(err_to_string)
     }
 
     async fn check(

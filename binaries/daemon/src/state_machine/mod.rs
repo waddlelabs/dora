@@ -112,6 +112,126 @@ impl StateMachineManager {
         self.managed_nodes.contains(node_id)
     }
 
+    /// Returns true if any state machine has not yet reached a terminal state.
+    /// Used to prevent premature dataflow finish when SM timer triggers or
+    /// other async events might still spawn nodes.
+    pub fn has_pending_work(&self) -> bool {
+        self.machines.values().any(|r| !r.finished)
+    }
+
+    /// Hot-swap state machine descriptors while preserving runtime state.
+    ///
+    /// - Existing machines: preserve `current_state`, `variables`, `state_entered_at`;
+    ///   replace descriptor. If `current_state` no longer exists, force to `initial_state`.
+    /// - New machines: create fresh runtime.
+    /// - Removed machines: return their managed nodes for stopping.
+    ///
+    /// Returns the set of nodes that should be stopped (from removed machines).
+    pub fn hot_swap(&mut self, new_descriptors: &[StateMachineDescriptor]) -> BTreeSet<NodeId> {
+        let mut new_machines = BTreeMap::new();
+        let mut new_node_to_machine = HashMap::new();
+        let mut new_managed_nodes = BTreeSet::new();
+        let mut nodes_to_stop = BTreeSet::new();
+
+        // Build set of new machine IDs
+        let new_ids: BTreeSet<&str> = new_descriptors.iter().map(|d| d.id.as_str()).collect();
+
+        // Identify removed machines and collect their nodes for stopping
+        for (old_id, old_runtime) in &self.machines {
+            if !new_ids.contains(old_id.as_str()) {
+                // Machine removed — collect nodes that were in its current state
+                if let Some(state) = old_runtime.descriptor.states.get(&old_runtime.current_state) {
+                    for node_name in &state.nodes {
+                        nodes_to_stop.insert(NodeId::from(node_name.clone()));
+                    }
+                }
+            }
+        }
+
+        // Process new descriptors
+        for desc in new_descriptors {
+            let runtime = if let Some(mut old_runtime) = self.machines.remove(&desc.id) {
+                // Existing machine — preserve state, update descriptor
+                let state_reset = !desc.states.contains_key(&old_runtime.current_state);
+                let current_state = if !state_reset {
+                    old_runtime.current_state.clone()
+                } else {
+                    info!(
+                        "[sm:{}] current state `{}` no longer exists, resetting to `{}`",
+                        desc.id, old_runtime.current_state, desc.initial_state
+                    );
+                    desc.initial_state.clone()
+                };
+
+                // Trigger state tracks partial `all` satisfaction keyed by
+                // transition indices — stale after descriptor change. Reset it.
+                old_runtime.trigger_state.reset();
+
+                // If current state was force-reset, clear completed_nodes too.
+                if state_reset {
+                    old_runtime.completed_nodes.clear();
+                }
+
+                // Re-register filters for the current state's transitions in
+                // the *new* descriptor (old filters may reference removed triggers).
+                old_runtime.filter_manager.clear_all();
+                if let Some(new_state) = desc.states.get(&current_state) {
+                    let mut filter_regs: Vec<(String, String)> = Vec::new();
+                    if let Some(transitions) = &new_state.transitions {
+                        for t in transitions {
+                            collect_filter_pairs(&t.trigger, &mut filter_regs);
+                        }
+                    }
+                    // Also register entry-trigger filters from all states
+                    for state in desc.states.values() {
+                        if let Some(entry_triggers) = &state.entry_triggers {
+                            for et in entry_triggers {
+                                collect_filter_pairs(&et.trigger, &mut filter_regs);
+                            }
+                        }
+                    }
+                    for (source, filter) in filter_regs {
+                        old_runtime.filter_manager.register(source, filter);
+                    }
+                }
+
+                StateMachineRuntime {
+                    descriptor: desc.clone(),
+                    current_state,
+                    variables: old_runtime.variables,
+                    initial_variables: desc.variables.clone().unwrap_or_default(),
+                    trigger_state: old_runtime.trigger_state,
+                    completed_nodes: old_runtime.completed_nodes,
+                    state_entered_at: old_runtime.state_entered_at,
+                    machine_started_at: old_runtime.machine_started_at,
+                    retry_count: old_runtime.retry_count,
+                    filter_manager: old_runtime.filter_manager,
+                    finished: old_runtime.finished,
+                }
+            } else {
+                // New machine — create fresh
+                StateMachineRuntime::new(desc)
+            };
+
+            // Rebuild node-to-machine mappings
+            for state in desc.states.values() {
+                for node_name in &state.nodes {
+                    let node_id = NodeId::from(node_name.clone());
+                    new_node_to_machine.insert(node_id.clone(), desc.id.clone());
+                    new_managed_nodes.insert(node_id);
+                }
+            }
+
+            new_machines.insert(desc.id.clone(), runtime);
+        }
+
+        self.machines = new_machines;
+        self.node_to_machine = new_node_to_machine;
+        self.managed_nodes = new_managed_nodes;
+
+        nodes_to_stop
+    }
+
     /// Returns the set of nodes that should be active at startup
     /// (i.e., in each machine's initial state).
     pub fn initial_active_nodes(&self) -> BTreeSet<NodeId> {
@@ -411,6 +531,10 @@ impl StateMachineManager {
             runtime.filter_manager.register(source, filter);
         }
 
+        // Track machine completion for premature-finish prevention.
+        // Reset on any transition to a non-terminal state (e.g., loop reset).
+        runtime.finished = is_terminal && !should_loop;
+
         Some(TransitionResult {
             nodes_to_stop,
             nodes_to_start,
@@ -668,6 +792,8 @@ struct StateMachineRuntime {
     machine_started_at: Instant,
     retry_count: u32,
     filter_manager: FilterWatcherManager,
+    /// Set to true when the machine reaches a terminal state (no outgoing transitions).
+    finished: bool,
 }
 
 impl StateMachineRuntime {
@@ -686,6 +812,7 @@ impl StateMachineRuntime {
             machine_started_at: Instant::now(),
             retry_count: 0,
             filter_manager: FilterWatcherManager::new(),
+            finished: false,
         }
     }
 }

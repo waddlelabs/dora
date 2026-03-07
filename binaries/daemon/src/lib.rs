@@ -921,6 +921,43 @@ impl Daemon {
                     .map_err(|_| error!("could not send reload reply from daemon to coordinator"));
                 RunStatus::Continue
             }
+            DaemonCoordinatorEvent::RestartNode {
+                dataflow_id,
+                node_id,
+            } => {
+                let result = self.restart_node(dataflow_id, &node_id).await;
+                let reply = DaemonCoordinatorReply::RestartNodeResult(
+                    result.map_err(|err| format!("{err:?}")),
+                );
+                let _ = reply_tx
+                    .send(Some(reply))
+                    .map_err(|_| error!("could not send restart_node reply from daemon to coordinator"));
+                RunStatus::Continue
+            }
+            DaemonCoordinatorEvent::UpdateDataflow {
+                dataflow_id,
+                added_nodes,
+                removed_nodes,
+                modified_nodes,
+                new_descriptor,
+            } => {
+                let result = self
+                    .handle_update_dataflow(
+                        dataflow_id,
+                        added_nodes,
+                        removed_nodes,
+                        modified_nodes,
+                        new_descriptor,
+                    )
+                    .await;
+                let reply = DaemonCoordinatorReply::UpdateDataflowResult(
+                    result.map_err(|err| format!("{err:?}")),
+                );
+                let _ = reply_tx
+                    .send(Some(reply))
+                    .map_err(|_| error!("could not send update_dataflow reply from daemon to coordinator"));
+                RunStatus::Continue
+            }
             DaemonCoordinatorEvent::StopDataflow {
                 dataflow_id,
                 grace_duration,
@@ -1406,12 +1443,10 @@ impl Daemon {
             None
         };
 
-        // Store spawner and working dirs for later state-machine transitions
-        if sm_initial_active.is_some() {
-            dataflow.spawner = Some(spawner.clone());
-            dataflow.base_working_dir = base_working_dir.clone();
-            dataflow.node_working_dirs = node_working_dirs.clone();
-        }
+        // Store spawner and working dirs for later restarts and state-machine transitions
+        dataflow.spawner = Some(spawner.clone());
+        dataflow.base_working_dir = base_working_dir.clone();
+        dataflow.node_working_dirs = node_working_dirs.clone();
 
         let mut tasks = Vec::new();
 
@@ -1420,19 +1455,18 @@ impl Daemon {
             let mut logger = logger.reborrow().for_node(node.id.clone());
             let local = spawn_nodes.contains(&node.id);
             if local {
+                // Store ALL local nodes in deferred_nodes for restart_node support
+                dataflow.deferred_nodes.insert(node.id.clone(), node.clone());
+
                 // If this node is SM-managed and NOT in the initial state, skip spawning
                 if let Some(active) = &sm_initial_active {
                     let is_managed = dataflow
                         .state_machine_manager
                         .as_ref()
                         .map_or(false, |sm| sm.is_managed(&node.id));
-                    if is_managed {
-                        // Store in deferred_nodes for potential re-spawn on later transitions
-                        dataflow.deferred_nodes.insert(node.id.clone(), node.clone());
-                        if !active.contains(&node.id) {
-                            // Not in the initial state — skip spawning now
-                            continue;
-                        }
+                    if is_managed && !active.contains(&node.id) {
+                        // Not in the initial state — skip spawning now
+                        continue;
                     }
                 }
 
@@ -2393,7 +2427,13 @@ impl Daemon {
             })?;
             dataflow.running_nodes.remove(node_id);
             // Check if all remaining nodes are dynamic (won't send SpawnedNodeResult)
-            !dataflow.pending_nodes.local_nodes_pending()
+            // AND no state machine has pending work (timers/events that might spawn nodes)
+            let sm_has_work = dataflow
+                .state_machine_manager
+                .as_ref()
+                .map_or(false, |sm| sm.has_pending_work());
+            !sm_has_work
+                && !dataflow.pending_nodes.local_nodes_pending()
                 && dataflow
                     .running_nodes
                     .iter()
@@ -2725,6 +2765,17 @@ impl Daemon {
                     }
                 }
 
+                // Re-check intentionally_stopped: process_sm_transitions may have
+                // called spawn_single_node for this same node_id, which inserts into
+                // intentionally_stopped to protect the new RunningNode.  Using the
+                // stale local `intentionally_stopped` (captured before SM processing)
+                // would cause handle_node_stop to remove the *new* RunningNode from
+                // running_nodes, killing the replacement process.
+                let intentionally_stopped = self
+                    .running
+                    .get(&dataflow_id)
+                    .map_or(false, |d| d.intentionally_stopped.contains(&node_id));
+
                 if restart {
                     self.logger
                         .for_dataflow(dataflow_id)
@@ -2949,6 +3000,15 @@ impl Daemon {
             }
         }
 
+        // Reset open_inputs for this node so the re-spawned instance starts
+        // with all inputs open.  Without this, inputs closed during the previous
+        // lifecycle would immediately trigger InputClosed / AllInputsClosed on
+        // the new instance's subscribe, breaking re-spawned SM nodes.
+        let initial_inputs: BTreeSet<DataId> = node_inputs(&node)
+            .into_keys()
+            .collect();
+        dataflow.open_inputs.insert(node_id.clone(), initial_inputs);
+
         // If a previous instance is still running (e.g. still draining its event
         // stream after receiving stop), drop it now so it gets killed before we
         // spawn the replacement.  Mark it as intentionally stopped so the exit
@@ -3026,6 +3086,174 @@ impl Daemon {
         }
 
         tracing::info!("[sm] spawned node `{node_id}` for state transition");
+        Ok(())
+    }
+
+    async fn handle_update_dataflow(
+        &mut self,
+        dataflow_id: DataflowId,
+        added_nodes: BTreeMap<NodeId, ResolvedNode>,
+        removed_nodes: BTreeSet<NodeId>,
+        modified_nodes: BTreeSet<NodeId>,
+        new_descriptor: Descriptor,
+    ) -> eyre::Result<()> {
+        // 1. Remove nodes
+        for node_id in &removed_nodes {
+            tracing::info!("[dev] removing node `{node_id}`");
+            let is_running = self
+                .running
+                .get(&dataflow_id)
+                .map_or(false, |d| d.running_nodes.contains_key(node_id));
+            if is_running {
+                self.stop_single_node(dataflow_id, node_id).await?;
+            }
+            // Clean up from deferred_nodes, open_inputs, mappings, timers
+            if let Some(dataflow) = self.running.get_mut(&dataflow_id) {
+                dataflow.deferred_nodes.remove(node_id);
+                dataflow.open_inputs.remove(node_id);
+                dataflow.intentionally_stopped.remove(node_id);
+            }
+        }
+
+        // 2. Modified nodes: update deferred_nodes and restart
+        for node_id in &modified_nodes {
+            tracing::info!("[dev] restarting modified node `{node_id}`");
+            // Update the deferred node with the new descriptor's resolved node if available
+            if let Some(new_node) = added_nodes.get(node_id) {
+                if let Some(dataflow) = self.running.get_mut(&dataflow_id) {
+                    dataflow.deferred_nodes.insert(node_id.clone(), new_node.clone());
+                }
+            }
+            self.restart_node(dataflow_id, node_id).await?;
+        }
+
+        // 3. Add new nodes
+        for (node_id, node) in &added_nodes {
+            if modified_nodes.contains(node_id) {
+                continue; // Already handled above
+            }
+            tracing::info!("[dev] adding node `{node_id}`");
+            if let Some(dataflow) = self.running.get_mut(&dataflow_id) {
+                // Set up mappings and open_inputs for the new node
+                let inputs = node_inputs(node);
+                for (input_id, input) in inputs {
+                    dataflow
+                        .open_inputs
+                        .entry(node_id.clone())
+                        .or_default()
+                        .insert(input_id.clone());
+                    match input.mapping {
+                        InputMapping::User(mapping) => {
+                            dataflow
+                                .mappings
+                                .entry(OutputId(mapping.source, mapping.output))
+                                .or_default()
+                                .insert((node_id.clone(), input_id));
+                        }
+                        InputMapping::Timer { interval } => {
+                            dataflow
+                                .timers
+                                .entry(interval)
+                                .or_default()
+                                .insert((node_id.clone(), input_id));
+                        }
+                    }
+                }
+                dataflow.deferred_nodes.insert(node_id.clone(), node.clone());
+            }
+            self.spawn_single_node(dataflow_id, node_id).await?;
+        }
+
+        // 4. Update stored descriptor and hot-swap state machines
+        let mut sm_nodes_to_stop = BTreeSet::new();
+        let mut sm_nodes_to_start = BTreeSet::new();
+        if let Some(dataflow) = self.running.get_mut(&dataflow_id) {
+            dataflow.descriptor = new_descriptor.clone();
+
+            if let Some(sm_descriptors) = &new_descriptor.state_machines {
+                if let Some(sm_manager) = &mut dataflow.state_machine_manager {
+                    sm_nodes_to_stop = sm_manager.hot_swap(sm_descriptors);
+                    // Determine which nodes from new/updated machines' initial states
+                    // need to be spawned (they aren't already running)
+                    sm_nodes_to_start = sm_manager
+                        .initial_active_nodes()
+                        .into_iter()
+                        .filter(|n| !dataflow.running_nodes.contains_key(n))
+                        .filter(|n| !sm_nodes_to_stop.contains(n))
+                        .collect();
+                } else if !sm_descriptors.is_empty() {
+                    let sm_manager = state_machine::StateMachineManager::new(sm_descriptors);
+                    sm_nodes_to_start = sm_manager
+                        .initial_active_nodes()
+                        .into_iter()
+                        .filter(|n| !dataflow.running_nodes.contains_key(n))
+                        .collect();
+                    dataflow.state_machine_manager = Some(sm_manager);
+                }
+            }
+        }
+
+        // Stop orphaned SM nodes (outside the dataflow borrow)
+        for node_id in &sm_nodes_to_stop {
+            tracing::info!("[dev] stopping orphaned SM node `{node_id}`");
+            self.stop_single_node(dataflow_id, node_id).await?;
+        }
+
+        // Spawn initial-state nodes from new/updated machines
+        for node_id in &sm_nodes_to_start {
+            tracing::info!("[dev] spawning SM initial-state node `{node_id}`");
+            if self
+                .running
+                .get(&dataflow_id)
+                .map_or(false, |d| d.deferred_nodes.contains_key(node_id))
+            {
+                self.spawn_single_node(dataflow_id, node_id).await?;
+            }
+        }
+
+        tracing::info!("[dev] dataflow update complete");
+        Ok(())
+    }
+
+    async fn restart_node(
+        &mut self,
+        dataflow_id: DataflowId,
+        node_id: &NodeId,
+    ) -> eyre::Result<()> {
+        // Stop the node if it's running
+        let is_running = self
+            .running
+            .get(&dataflow_id)
+            .map_or(false, |d| d.running_nodes.contains_key(node_id));
+
+        if is_running {
+            self.stop_single_node(dataflow_id, node_id).await?;
+
+            // Wait for the node to actually exit (poll until it's gone from running_nodes)
+            let start = Instant::now();
+            loop {
+                let still_running = self
+                    .running
+                    .get(&dataflow_id)
+                    .map_or(false, |d| d.running_nodes.contains_key(node_id));
+                if !still_running {
+                    break;
+                }
+                if start.elapsed() > Duration::from_secs(10) {
+                    tracing::warn!("node `{node_id}` did not exit within 10s, force-spawning replacement");
+                    // Force-remove the old running node
+                    if let Some(dataflow) = self.running.get_mut(&dataflow_id) {
+                        dataflow.running_nodes.remove(node_id);
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        // Spawn the node fresh
+        self.spawn_single_node(dataflow_id, node_id).await?;
+        tracing::info!("restarted node `{node_id}` in dataflow `{dataflow_id}`");
         Ok(())
     }
 

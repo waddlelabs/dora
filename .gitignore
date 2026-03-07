@@ -181,3 +181,6 @@ out/
 yolo.yml
 
 ~*
+
+# WAFL secrets
+.wafl/secrets.env

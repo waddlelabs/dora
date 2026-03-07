@@ -105,6 +105,8 @@ pub enum DaemonCoordinatorReply {
     TriggerBuildResult(Result<(), String>),
     TriggerSpawnResult(Result<(), String>),
     ReloadResult(Result<(), String>),
+    RestartNodeResult(Result<(), String>),
+    UpdateDataflowResult(Result<(), String>),
     StopResult(Result<(), String>),
     DestroyResult {
         result: Result<(), String>,

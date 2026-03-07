@@ -1081,6 +1081,121 @@ async fn reload_dataflow(
     Ok(())
 }
 
+async fn restart_node_on_daemon(
+    running_dataflows: &DashMap<Uuid, RunningDataflow>,
+    dataflow_id: Uuid,
+    node_id: NodeId,
+    daemon_connections: &DaemonConnections,
+    timestamp: uhlc::Timestamp,
+) -> eyre::Result<()> {
+    // Find which daemon hosts this node
+    let daemon_stream: Arc<tokio::sync::Mutex<TcpStream>> = {
+        let Some(dataflow) = running_dataflows.get(&dataflow_id) else {
+            bail!("No running dataflow found with UUID `{dataflow_id}`")
+        };
+        let daemon_id = dataflow
+            .node_to_daemon
+            .get(&node_id)
+            .ok_or_else(|| eyre!("node `{node_id}` not found in dataflow `{dataflow_id}`"))?;
+        daemon_connections
+            .get_stream(daemon_id)
+            .ok_or_else(|| eyre!("no connection to daemon `{daemon_id}`"))?
+    };
+
+    let message = serde_json::to_vec(&Timestamped {
+        inner: DaemonCoordinatorEvent::RestartNode {
+            dataflow_id,
+            node_id: node_id.clone(),
+        },
+        timestamp,
+    })?;
+
+    let mut stream = daemon_stream.lock().await;
+    tcp_send(&mut stream, &message)
+        .await
+        .wrap_err("failed to send restart_node message to daemon")?;
+
+    let reply_raw = tcp_receive(&mut stream)
+        .await
+        .wrap_err("failed to receive restart_node reply from daemon")?;
+    match serde_json::from_slice(&reply_raw)
+        .wrap_err("failed to deserialize restart_node reply from daemon")?
+    {
+        DaemonCoordinatorReply::RestartNodeResult(result) => result
+            .map_err(|e| eyre!(e))
+            .wrap_err("failed to restart node")?,
+        other => bail!("unexpected reply after sending restart_node: {other:?}"),
+    }
+
+    tracing::info!("successfully restarted node `{node_id}` in dataflow `{dataflow_id}`");
+    Ok(())
+}
+
+async fn update_dataflow_on_daemons(
+    running_dataflows: &DashMap<Uuid, RunningDataflow>,
+    dataflow_id: Uuid,
+    added_nodes: BTreeMap<NodeId, ResolvedNode>,
+    removed_nodes: BTreeSet<NodeId>,
+    modified_nodes: BTreeSet<NodeId>,
+    new_descriptor: Descriptor,
+    daemon_connections: &DaemonConnections,
+    timestamp: uhlc::Timestamp,
+) -> eyre::Result<()> {
+    // Collect all daemon streams
+    let daemon_streams: Vec<(DaemonId, Arc<tokio::sync::Mutex<TcpStream>>)> = {
+        let Some(dataflow) = running_dataflows.get(&dataflow_id) else {
+            bail!("No running dataflow found with UUID `{dataflow_id}`")
+        };
+        dataflow
+            .daemons
+            .iter()
+            .filter_map(|daemon_id| {
+                daemon_connections
+                    .get_stream(daemon_id)
+                    .map(|s| (daemon_id.clone(), s))
+            })
+            .collect()
+    };
+
+    let message = serde_json::to_vec(&Timestamped {
+        inner: DaemonCoordinatorEvent::UpdateDataflow {
+            dataflow_id,
+            added_nodes,
+            removed_nodes,
+            modified_nodes,
+            new_descriptor: new_descriptor.clone(),
+        },
+        timestamp,
+    })?;
+
+    for (_daemon_id, stream) in &daemon_streams {
+        let mut stream = stream.lock().await;
+        tcp_send(&mut stream, &message)
+            .await
+            .wrap_err("failed to send update_dataflow message to daemon")?;
+
+        let reply_raw = tcp_receive(&mut stream)
+            .await
+            .wrap_err("failed to receive update_dataflow reply from daemon")?;
+        match serde_json::from_slice(&reply_raw)
+            .wrap_err("failed to deserialize update_dataflow reply from daemon")?
+        {
+            DaemonCoordinatorReply::UpdateDataflowResult(result) => result
+                .map_err(|e| eyre!(e))
+                .wrap_err("failed to update dataflow")?,
+            other => bail!("unexpected reply after sending update_dataflow: {other:?}"),
+        }
+    }
+
+    // Update stored descriptor in coordinator
+    if let Some(mut dataflow) = running_dataflows.get_mut(&dataflow_id) {
+        dataflow.descriptor = new_descriptor;
+    }
+
+    tracing::info!("successfully updated dataflow `{dataflow_id}`");
+    Ok(())
+}
+
 async fn retrieve_logs(
     running_dataflows: &DashMap<Uuid, RunningDataflow>,
     archived_dataflows: &DashMap<Uuid, ArchivedDataflow>,

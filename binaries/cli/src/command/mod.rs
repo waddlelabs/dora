@@ -3,6 +3,8 @@ mod completion;
 mod coordinator;
 mod daemon;
 mod destroy;
+mod dev;
+mod dev_diff;
 mod graph;
 mod inspect;
 mod list;
@@ -27,6 +29,7 @@ use completion::Completion;
 use coordinator::Coordinator;
 use daemon::Daemon;
 use destroy::Destroy;
+use dev::Dev;
 use eyre::Context;
 use graph::Graph;
 use inspect::Inspect;
@@ -57,6 +60,8 @@ pub enum Command {
     Up(Up),
     Destroy(Destroy),
     Start(Start),
+    /// Start a dataflow with live-reload: file changes automatically restart affected nodes.
+    Dev(Dev),
     Stop(Stop),
     #[clap(alias = "ps")]
     List(ListArgs),
@@ -117,6 +122,7 @@ impl Executable for Command {
             Command::Up(args) => args.execute().await,
             Command::Destroy(args) => args.execute().await,
             Command::Start(args) => args.execute().await,
+            Command::Dev(args) => args.execute().await,
             Command::Stop(args) => args.execute().await,
             Command::List(args) => args.execute().await,
             Command::Logs(args) => args.execute().await,

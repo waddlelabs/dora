@@ -10,7 +10,7 @@ use crate::{
     coordinator_to_cli::{
         CheckDataflowReply, DataflowInfo, DataflowList, NodeInfo, StopDataflowReply, VersionInfo,
     },
-    descriptor::Descriptor,
+    descriptor::{Descriptor, ResolvedNode},
     id::{NodeId, OperatorId},
 };
 
@@ -74,6 +74,14 @@ pub trait CliControl {
         node_id: NodeId,
         operator_id: Option<OperatorId>,
     ) -> Result<Uuid>;
+    async fn restart_node(dataflow_id: Uuid, node_id: NodeId) -> Result<()>;
+    async fn update_dataflow(
+        dataflow_id: Uuid,
+        added_nodes: BTreeMap<NodeId, ResolvedNode>,
+        removed_nodes: BTreeSet<NodeId>,
+        modified_nodes: BTreeSet<NodeId>,
+        new_descriptor: Descriptor,
+    ) -> Result<()>;
     async fn check(dataflow_uuid: Uuid) -> Result<CheckDataflowReply>;
     async fn stop(
         dataflow_uuid: Uuid,

@@ -388,6 +388,15 @@ fn check_state_machines(
                             ));
                         }
                     }
+                    if let Some(actions) = &t.actions {
+                        validate_actions(
+                            actions,
+                            &variable_names,
+                            machine_id,
+                            &format!("state `{state_id}`, transition[{i}]"),
+                            errors,
+                        );
+                    }
                 }
             }
 
@@ -413,6 +422,15 @@ fn check_state_machines(
                                 ));
                             }
                         }
+                    }
+                    if let Some(actions) = &et.actions {
+                        validate_actions(
+                            actions,
+                            &variable_names,
+                            machine_id,
+                            &format!("state `{state_id}`, entry_trigger[{i}]"),
+                            errors,
+                        );
                     }
                 }
             }
@@ -441,7 +459,7 @@ fn check_state_machines(
                 }
             }
 
-            // Validate on_enter.reset_vars
+            // Validate on_enter
             if let Some(on_enter) = &state.on_enter {
                 if let Some(reset_vars) = &on_enter.reset_vars {
                     for var in reset_vars {
@@ -453,6 +471,26 @@ fn check_state_machines(
                         }
                     }
                 }
+                if let Some(actions) = &on_enter.actions {
+                    validate_actions(
+                        actions,
+                        &variable_names,
+                        machine_id,
+                        &format!("state `{state_id}`, on_enter"),
+                        errors,
+                    );
+                }
+            }
+
+            // Validate on_exit actions
+            if let Some(on_exit) = &state.on_exit {
+                validate_actions(
+                    on_exit,
+                    &variable_names,
+                    machine_id,
+                    &format!("state `{state_id}`, on_exit"),
+                    errors,
+                );
             }
         }
 
@@ -466,6 +504,54 @@ fn check_state_machines(
                     ));
                 }
             }
+        }
+
+        // Validate on_complete.actions
+        if let Some(on_complete) = &machine.on_complete {
+            if let Some(actions) = &on_complete.actions {
+                validate_actions(
+                    actions,
+                    &variable_names,
+                    machine_id,
+                    "on_complete",
+                    errors,
+                );
+            }
+        }
+    }
+}
+
+/// Validate a list of SmActions, checking that variable references exist.
+fn validate_actions(
+    actions: &[dora_message::descriptor::SmAction],
+    variable_names: &BTreeSet<&str>,
+    machine_id: &str,
+    context: &str,
+    errors: &mut Vec<String>,
+) {
+    use dora_message::descriptor::SmAction;
+
+    for (i, action) in actions.iter().enumerate() {
+        match action {
+            SmAction::SetVariable(sv) => {
+                if !variable_names.contains(sv.set_variable.name.as_str()) {
+                    errors.push(format!(
+                        "state machine `{machine_id}`, {context}, action[{i}]: \
+                         set_variable references unknown variable `{}`",
+                        sv.set_variable.name
+                    ));
+                }
+            }
+            SmAction::CaptureVariable(cv) => {
+                if !variable_names.contains(cv.capture_variable.name.as_str()) {
+                    errors.push(format!(
+                        "state machine `{machine_id}`, {context}, action[{i}]: \
+                         capture_variable references unknown variable `{}`",
+                        cv.capture_variable.name
+                    ));
+                }
+            }
+            SmAction::EmitEvent(_) | SmAction::Log(_) | SmAction::CaptureInput(_) => {}
         }
     }
 }

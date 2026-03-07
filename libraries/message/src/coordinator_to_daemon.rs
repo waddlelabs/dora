@@ -50,6 +50,17 @@ pub enum DaemonCoordinatorEvent {
         node_id: NodeId,
         operator_id: Option<OperatorId>,
     },
+    RestartNode {
+        dataflow_id: DataflowId,
+        node_id: NodeId,
+    },
+    UpdateDataflow {
+        dataflow_id: DataflowId,
+        added_nodes: BTreeMap<NodeId, ResolvedNode>,
+        removed_nodes: BTreeSet<NodeId>,
+        modified_nodes: BTreeSet<NodeId>,
+        new_descriptor: Descriptor,
+    },
     Logs {
         dataflow_id: DataflowId,
         node_id: NodeId,
